@@ -5,11 +5,12 @@ pub mod oneflight;
 mod types;
 
 use futures::{
-    StreamExt, TryStreamExt,
+    Stream, StreamExt, TryStreamExt,
     lock::Mutex,
     stream::{self, FuturesUnordered},
 };
 use std::{
+    cmp::Ordering,
     collections::{HashMap, HashSet},
     fmt::Debug,
     fmt::Display,
@@ -44,6 +45,8 @@ where
         expected: ContentHash,
         actual: ContentHash,
     },
+    #[error("cannot diff trees of different shapes")]
+    ShapeMismatch,
     #[error(transparent)]
     Backend(#[from] T),
 }
@@ -109,6 +112,135 @@ pub struct MerkleStore<B> {
     /// Serializes commits and `set_root`. The root lock itself is only held
     /// for a moment to read or swap the root, so readers never wait on a commit.
     commit_lock: Mutex<()>,
+}
+
+/// A name that differs between two roots, from [`MerkleStore::diff`].
+///
+/// ```
+/// # futures::executor::block_on(async {
+/// use futures::TryStreamExt;
+/// use merkle_store::{Change, MerkleStore, TreeParameters, memstore::MemoryStore};
+///
+/// let store = MerkleStore::new(MemoryStore::new(), 4, TreeParameters { depth: 2, breadth: 4 });
+/// store.put_object("a", b"1".to_vec()).await.unwrap();
+/// store.commit().await.unwrap();
+///
+/// let changes: Vec<_> = store.diff(None, store.root()).try_collect().await.unwrap();
+/// assert!(matches!(&changes[..], [Change::Added { name, .. }] if name == "a"));
+/// assert_eq!(changes[0].name(), "a");
+/// # });
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// Only in the new root.
+    Added { name: String, hash: SizedHash },
+    /// Only in the old root.
+    Removed { name: String, hash: SizedHash },
+    /// In both roots, with different data.
+    Modified {
+        name: String,
+        old: SizedHash,
+        new: SizedHash,
+    },
+}
+
+impl Change {
+    pub fn name(&self) -> &str {
+        match self {
+            Change::Added { name, .. }
+            | Change::Removed { name, .. }
+            | Change::Modified { name, .. } => name,
+        }
+    }
+}
+
+/// Loaded old and new nodes of a subtree pair.
+type LoadedPair = (Option<Arc<Node>>, Option<Arc<Node>>);
+
+/// State of a [`MerkleStore::diff`] stream.
+struct DiffState<F> {
+    /// Index pairs with differing slots left to load, depth-first.
+    stack: Vec<IndexScan>,
+    /// Pairs being loaded, at most `parallel`.
+    loading: FuturesUnordered<F>,
+    /// Leaf pair being merged.
+    merge: Option<LeafMerge>,
+}
+
+/// Cursor over the differing slots of two equal-width index nodes (`None`
+/// is empty).
+struct IndexScan {
+    old: Option<Arc<Node>>,
+    new: Option<Arc<Node>>,
+    slot: usize,
+}
+
+impl IndexScan {
+    fn next(&mut self) -> Option<(Option<SizedHash>, Option<SizedHash>)> {
+        let old = self.old.as_deref().and_then(Node::as_index);
+        let new = self.new.as_deref().and_then(Node::as_index);
+        let count = old.or(new)?.slot_count();
+        while self.slot < count {
+            let i = self.slot;
+            self.slot += 1;
+            let a = old.and_then(|n| n.slot(i)).copied();
+            let b = new.and_then(|n| n.slot(i)).copied();
+            if a != b {
+                return Some((a, b));
+            }
+        }
+        None
+    }
+}
+
+/// Merges two sorted leaves (`None` is empty) into changes.
+struct LeafMerge {
+    old: Option<Arc<Node>>,
+    new: Option<Arc<Node>>,
+    i: usize,
+    j: usize,
+}
+
+impl LeafMerge {
+    fn next(&mut self) -> Option<Change> {
+        fn entries(node: &Option<Arc<Node>>) -> &[(String, SizedHash)] {
+            node.as_deref()
+                .and_then(Node::as_leaf)
+                .map_or(&[], |leaf| leaf.entries())
+        }
+        let (old, new) = (entries(&self.old), entries(&self.new));
+        loop {
+            let order = match (old.get(self.i), new.get(self.j)) {
+                (None, None) => return None,
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(a), Some(b)) => a.0.cmp(&b.0),
+            };
+            match order {
+                Ordering::Less => {
+                    let (name, hash) = &old[self.i];
+                    self.i += 1;
+                    let (name, hash) = (name.clone(), *hash);
+                    return Some(Change::Removed { name, hash });
+                }
+                Ordering::Greater => {
+                    let (name, hash) = &new[self.j];
+                    self.j += 1;
+                    let (name, hash) = (name.clone(), *hash);
+                    return Some(Change::Added { name, hash });
+                }
+                Ordering::Equal => {
+                    let ((name, old), (_, new)) = (&old[self.i], &new[self.j]);
+                    self.i += 1;
+                    self.j += 1;
+                    if old != new {
+                        let (name, old, new) = (name.clone(), *old, *new);
+                        return Some(Change::Modified { name, old, new });
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A queued change to a name: `Some(hash)` to put, `None` to delete.
@@ -396,6 +528,99 @@ impl<B: TreeReader> MerkleStore<B> {
         })
         .await?;
         Ok(names)
+    }
+
+    /// Streams the names that differ from `old` to `new`, in no particular
+    /// order. `None` is the empty tree.
+    ///
+    /// Skips subtrees with equal hashes. Yields [`Error::ShapeMismatch`] if
+    /// the trees were built with different `TreeParameters`.
+    ///
+    /// ```
+    /// # futures::executor::block_on(async {
+    /// use futures::TryStreamExt;
+    /// use merkle_store::{Change, MerkleStore, TreeParameters, memstore::MemoryStore};
+    ///
+    /// let store = MerkleStore::new(MemoryStore::new(), 4, TreeParameters { depth: 2, breadth: 4 });
+    /// store.put_object("a", b"1".to_vec()).await.unwrap();
+    /// store.commit().await.unwrap();
+    /// let old = store.root();
+    ///
+    /// store.put_object("a", b"2".to_vec()).await.unwrap();
+    /// store.commit().await.unwrap();
+    ///
+    /// let changes: Vec<_> = store.diff(old, store.root()).try_collect().await.unwrap();
+    /// assert!(matches!(&changes[..], [Change::Modified { .. }]));
+    /// # });
+    /// ```
+    pub fn diff(
+        &self,
+        old: Option<SizedHash>,
+        new: Option<SizedHash>,
+    ) -> impl Stream<Item = MerkleResult<Change, B::Error>> + '_ {
+        let state = DiffState {
+            stack: Vec::new(),
+            loading: FuturesUnordered::new(),
+            merge: None,
+        };
+        if old != new {
+            state.loading.push(self.load_pair(old, new));
+        }
+        stream::try_unfold(state, move |mut state| async move {
+            loop {
+                if let Some(merge) = &mut state.merge {
+                    match merge.next() {
+                        Some(change) => return Ok(Some((change, state))),
+                        None => state.merge = None,
+                    }
+                }
+                while state.loading.len() < self.parallel.max(1)
+                    && let Some(scan) = state.stack.last_mut()
+                {
+                    match scan.next() {
+                        Some((old, new)) => state.loading.push(self.load_pair(old, new)),
+                        None => _ = state.stack.pop(),
+                    }
+                }
+                let Some((old, new)) = state.loading.try_next().await? else {
+                    return Ok(None);
+                };
+                match (old.as_deref(), new.as_deref()) {
+                    (Some(Node::Index(a)), Some(Node::Index(b)))
+                        if a.len_bits() != b.len_bits() =>
+                    {
+                        return Err(Error::ShapeMismatch);
+                    }
+                    (Some(Node::Index(_)), Some(Node::Leaf(_)))
+                    | (Some(Node::Leaf(_)), Some(Node::Index(_))) => {
+                        return Err(Error::ShapeMismatch);
+                    }
+                    (Some(Node::Index(_)), _) | (_, Some(Node::Index(_))) => {
+                        state.stack.push(IndexScan { old, new, slot: 0 });
+                    }
+                    _ => {
+                        state.merge = Some(LeafMerge {
+                            old,
+                            new,
+                            i: 0,
+                            j: 0,
+                        })
+                    }
+                }
+            }
+        })
+    }
+
+    async fn load_pair(
+        &self,
+        old: Option<SizedHash>,
+        new: Option<SizedHash>,
+    ) -> MerkleResult<LoadedPair, B::Error> {
+        let load = async |hash: Option<SizedHash>| match hash {
+            Some(hash) => self.load_node(&hash).await.map(Some),
+            None => Ok(None),
+        };
+        futures::try_join!(load(old), load(new))
     }
 
     /// Calls `visit` with every node reachable from the root, loading nodes

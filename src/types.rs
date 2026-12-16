@@ -79,6 +79,17 @@ impl IndexNode {
     pub fn iter(&self) -> impl Iterator<Item = &SizedHash> {
         self.0.iter().filter(|node| !node.is_null())
     }
+
+    /// Number of slots, empty or not.
+    pub fn slot_count(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Slot `i`; `None` if empty.
+    pub fn slot(&self, i: usize) -> Option<&SizedHash> {
+        let hash = &self.0[i];
+        (!hash.is_null()).then_some(hash)
+    }
 }
 
 impl Debug for IndexNode {
@@ -125,6 +136,11 @@ impl LeafNode {
 
     pub fn iter(&self) -> impl Iterator<Item = (&String, &SizedHash)> {
         self.0.iter().map(|(k, v)| (k, v))
+    }
+
+    /// Entries sorted by name.
+    pub fn entries(&self) -> &[(String, SizedHash)] {
+        &self.0
     }
 }
 
@@ -348,8 +364,8 @@ mod tests {
         assert_eq!(r.0, 0b0011_0101_1001_0110);
 
         let (l, r) = NameHash(0b1010_1100_1111_0001_0011_0101_1001_0110, 32).split(17);
-        assert_eq!(l.0, 0b1010_1100_1111_000);
-        assert_eq!(r.0, 0b10011_0101_1001_0110);
+        assert_eq!(l.0, 0b101_0110_0111_1000);
+        assert_eq!(r.0, 0b1_0011_0101_1001_0110);
     }
 
     #[test]
@@ -423,7 +439,7 @@ mod tests {
 
         // bits 13..26, spanning several bytes
         let v = window(k, 1, 13);
-        assert_eq!(v.0, 0b101_0111_1011_10);
+        assert_eq!(v.0, 0b1_0101_1110_1110);
     }
 
     #[test]
